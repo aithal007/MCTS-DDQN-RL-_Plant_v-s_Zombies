@@ -143,6 +143,25 @@ class PvZDualNet(nn.Module):
 
         return probs, val
 
+    def predict_batch(
+        self,
+        obs_batch: np.ndarray,
+        mask_batch: Optional[np.ndarray] = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Vectorized batch prediction across multiple MCTS leaf states."""
+        self.eval()
+        with torch.inference_mode():
+            device = next(self.parameters()).device
+            obs_t = torch.from_numpy(obs_batch).float().to(device)
+            mask_t = (
+                torch.from_numpy(mask_batch).bool().to(device)
+                if mask_batch is not None
+                else None
+            )
+            logits, values = self.forward(obs_t, mask_t)
+            probs = F.softmax(logits, dim=-1).cpu().numpy()
+            return probs, values.squeeze(-1).cpu().numpy()
+
 
 class DuelingDDQN(nn.Module):
     """Dueling Double DQN network.

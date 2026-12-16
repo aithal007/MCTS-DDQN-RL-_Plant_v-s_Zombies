@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import math
 import copy
-from typing import Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -96,6 +97,8 @@ class MCTS:
         dirichlet_alpha: float = 0.3,
         dirichlet_epsilon: float = 0.25,
         temperature: float = 1.0,
+        batch_size: int = 8,
+        num_workers: int = 4,
     ):
         self.network = network
         self.num_simulations = num_simulations
@@ -103,6 +106,11 @@ class MCTS:
         self.dirichlet_alpha = dirichlet_alpha
         self.dirichlet_epsilon = dirichlet_epsilon
         self.temperature = temperature
+        self.batch_size = max(1, batch_size)
+        self.num_workers = max(1, num_workers)
+        self._pool: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(max_workers=self.num_workers) if self.num_workers > 1 else None
+        )
 
     def search(self, root_engine: PvZEngine) -> tuple[np.ndarray, float]:
         """Run MCTS from the given state and return improved policy.
@@ -281,3 +289,134 @@ class MCTS:
                     policy[mask] = 1.0 / mask.sum()
 
         return policy
+
+    def search_parallel(self, root_engine: PvZEngine) -> tuple[np.ndarray, float]:
+        """Run multithreaded + vectorized batched MCTS simulations with virtual loss."""
+        root = MCTSNode(
+            state_engine=SimulatorWrapper.clone_engine(root_engine),
+            n_actions=1 + 7 * 5 * 9,  # 316
+        )
+        self._expand(root)
+
+        if self.dirichlet_alpha > 0:
+            noise = np.random.dirichlet([self.dirichlet_alpha] * root.n_actions)
+            root.prior = (1 - self.dirichlet_epsilon) * root.prior + self.dirichlet_epsilon * noise
+            root.prior[~root.action_mask] = 0.0
+            total = root.prior.sum()
+            if total > 0:
+                root.prior /= total
+
+        has_batch = hasattr(self.network, "predict_batch")
+        remaining = self.num_simulations
+
+        while remaining > 0:
+            b = min(self.batch_size, remaining)
+            remaining -= b
+
+            pending_paths: List[List[MCTSNode]] = []
+            pending_expand: List[Tuple[MCTSNode, int]] = []
+
+            for _ in range(b):
+                node = root
+                search_path = [node]
+                while node.expanded and not node.is_terminal:
+                    action = self._select_action(node)
+                    if action in node.children:
+                        node = node.children[action]
+                        search_path.append(node)
+                    else:
+                        node.visit_count[action] += 1.0
+                        pending_expand.append((node, action))
+                        pending_paths.append(search_path)
+                        break
+                else:
+                    pending_paths.append(search_path)
+
+            def _clone_and_step(item: Tuple[MCTSNode, int]) -> Tuple[MCTSNode, int, MCTSNode]:
+                parent_node, act = item
+                child_eng = SimulatorWrapper.clone_engine(parent_node.state_engine)
+                SimulatorWrapper.simulate_action(child_eng, act)
+                child = MCTSNode(
+                    state_engine=child_eng,
+                    parent=parent_node,
+                    parent_action=act,
+                    n_actions=parent_node.n_actions,
+                )
+                return parent_node, act, child
+
+            if pending_expand:
+                if self._pool is not None and len(pending_expand) >= 4:
+                    expanded_children = list(self._pool.map(_clone_and_step, pending_expand))
+                else:
+                    expanded_children = [_clone_and_step(item) for item in pending_expand]
+                expand_iter = iter(expanded_children)
+                new_paths: List[List[MCTSNode]] = []
+                for path in pending_paths:
+                    last = path[-1]
+                    if last.expanded and not last.is_terminal:
+                        p_node, act, ch = next(expand_iter)
+                        p_node.visit_count[act] = max(0.0, p_node.visit_count[act] - 1.0)
+                        if act not in p_node.children:
+                            p_node.children[act] = ch
+                        path.append(p_node.children[act])
+                    new_paths.append(path)
+                pending_paths = new_paths
+
+            eval_nodes = [p[-1] for p in pending_paths if not p[-1].is_terminal]
+            if eval_nodes:
+                obs_batch = np.stack(
+                    [SimulatorWrapper.get_observation(n.state_engine.state) for n in eval_nodes]
+                )
+                mask_batch = np.stack([n.action_mask for n in eval_nodes])
+                if has_batch:
+                    probs_b, vals_b = self.network.predict_batch(obs_batch, mask_batch)
+                else:
+                    preds = [self.network.predict(o, m) for o, m in zip(obs_batch, mask_batch)]
+                    probs_b = np.stack([p[0] for p in preds])
+                    vals_b = np.array([p[1] for p in preds], dtype=np.float32)
+
+                eval_idx = 0
+                for path in pending_paths:
+                    leaf = path[-1]
+                    if leaf.is_terminal:
+                        val = leaf.terminal_value
+                    else:
+                        probs = probs_b[eval_idx]
+                        val = float(vals_b[eval_idx])
+                        eval_idx += 1
+                        if not leaf.expanded:
+                            leaf.prior = probs.copy()
+                            leaf.prior[~leaf.action_mask] = 0.0
+                            s = leaf.prior.sum()
+                            if s > 0:
+                                leaf.prior /= s
+                            elif leaf.action_mask.any():
+                                leaf.prior[leaf.action_mask] = 1.0 / leaf.action_mask.sum()
+                            leaf.expanded = True
+                    self._backup(path, val)
+            else:
+                for path in pending_paths:
+                    self._backup(path, path[-1].terminal_value)
+
+        policy = self._get_policy(root)
+        root_value = (
+            float(root.q_values()[root.action_mask].mean()) if root.action_mask.any() else 0.0
+        )
+        return policy, root_value
+
+
+class ParallelMCTSRunner:
+    """Multithreaded episode/rollout executor for vectorized PvZ MCTS self-play."""
+
+    def __init__(self, network, num_simulations: int = 50, num_workers: int = 4) -> None:
+        self.mcts = MCTS(
+            network=network,
+            num_simulations=num_simulations,
+            batch_size=8,
+            num_workers=num_workers,
+        )
+        self.num_workers = num_workers
+
+    def run_parallel_searches(self, engines: Sequence[PvZEngine]) -> List[Tuple[np.ndarray, float]]:
+        with ThreadPoolExecutor(max_workers=self.num_workers) as pool:
+            return list(pool.map(self.mcts.search_parallel, engines))

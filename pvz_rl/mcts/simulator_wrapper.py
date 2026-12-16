@@ -32,6 +32,8 @@ _MAX_HP = 4000.0
 _MAX_ZOMBIE_HP = 1500.0
 _MAX_COOLDOWN = 1500.0
 _PLANT_TYPES = [pt for pt in PlantType if pt != PlantType.NONE]
+_PLANT_COSTS = np.array([PLANT_STATS[pt]["cost"] for pt in _PLANT_TYPES], dtype=np.float32)
+_PLANT_MAX_HPS = {pt: max(PLANT_STATS[pt]["hp"], 1) for pt in _PLANT_TYPES}
 
 
 class SimulatorWrapper:
@@ -144,7 +146,7 @@ class SimulatorWrapper:
 
     @staticmethod
     def get_action_mask(state: GameState) -> np.ndarray:
-        """Compute valid action mask from a GameState.
+        """Compute valid action mask via vectorized occupancy and plant-affordability checks.
 
         Returns:
             Boolean array of shape (action_dim,) where True = valid action.
@@ -153,16 +155,22 @@ class SimulatorWrapper:
         mask = np.zeros(action_dim, dtype=bool)
         mask[0] = True  # noop always valid
 
-        for i, pt in enumerate(_PLANT_TYPES):
-            stats = PLANT_STATS[pt]
-            can_afford = state.sun >= stats["cost"]
-            off_cooldown = state.plant_cooldowns.get(pt, 0) <= 0
-            if can_afford and off_cooldown:
-                for r in range(ROWS):
-                    for c in range(COLS):
-                        if (r, c) not in state.grid:
-                            idx = 1 + i * (ROWS * COLS) + r * COLS + c
-                            mask[idx] = True
+        can_use = np.array(
+            [
+                state.sun >= PLANT_STATS[pt]["cost"] and state.plant_cooldowns.get(pt, 0) <= 0
+                for pt in _PLANT_TYPES
+            ],
+            dtype=bool,
+        )
+        if not can_use.any():
+            return mask
+
+        free_cells = np.ones((ROWS, COLS), dtype=bool)
+        for r, c in state.grid:
+            free_cells[r, c] = False
+        free_flat = free_cells.ravel()
+
+        mask[1:] = (can_use[:, None] & free_flat[None, :]).ravel()
         return mask
 
     @staticmethod
